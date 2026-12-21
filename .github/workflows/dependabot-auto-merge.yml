@@ -15,7 +15,7 @@ name: Bot auto-merge
     types:
     - completed
 permissions:
-  actions: read
+  actions: write
   checks: read
   statuses: read
   contents: write
@@ -99,7 +99,13 @@ jobs:
                 }
               }`, {id: pr.node_id, method: method.toUpperCase(), sha: ref});
             } else {
-              await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});
+              const merge = await github.rest.pulls.merge({
+                owner, repo, pull_number, sha: ref, merge_method: method
+              });
+              if (!merge.data.merged) throw new Error(`PR #${pull_number}: merge failed`);
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: 'ci.yml', ref: repository.default_branch
+              });
             }
             core.info(`PR #${pull_number}: normal bot automerge requested for ${ref}`);
           }
