@@ -34,6 +34,7 @@ jobs:
         script: |
           // Executed only as trusted workflow code; never checks out or evaluates PR code.
           const {owner, repo} = context.repo;
+          const {createHash} = require('node:crypto');
           const fullName = `${owner}/${repo}`;
           const repository = (await github.rest.repos.get({owner, repo})).data;
           if (owner !== 'JerrettDavis' || repository.owner.type !== 'User' ||
@@ -53,12 +54,82 @@ jobs:
                 pr.head.repo?.full_name !== fullName || pr.base.repo.full_name !== fullName ||
                 pr.base.ref !== repository.default_branch) continue;
             const ref = pr.head.sha;
+            let trustedDependencyBranch = false;
+            if (pr.user.login === 'dependabot[bot]') {
+              const files = await github.paginate(github.rest.pulls.listFiles,
+                {owner, repo, pull_number, per_page: 100});
+              const paths = files.map(file => file.filename);
+              if (paths.includes('pyproject.toml') &&
+                  paths.every(path => ['pyproject.toml', 'MANIFEST.sha256'].includes(path))) {
+                const readFile = async (path, fileRef) => {
+                  const file = (await github.rest.repos.getContent({owner, repo, path, ref: fileRef})).data;
+                  if (Array.isArray(file) || file.type !== 'file' || file.encoding !== 'base64') {
+                    throw new Error(`PR #${pull_number}: cannot read ${path}`);
+                  }
+                  return file;
+                };
+                const [project, manifest, headCi, baseCi] = await Promise.all([
+                  readFile('pyproject.toml', ref),
+                  readFile('MANIFEST.sha256', ref),
+                  readFile('.github/workflows/ci.yml', ref),
+                  readFile('.github/workflows/ci.yml', repository.default_branch)
+                ]);
+                if (headCi.sha !== baseCi.sha) {
+                  core.info(`PR #${pull_number}: waiting for the current trusted CI workflow`);
+                  continue;
+                }
+                trustedDependencyBranch = true;
+                const digest = createHash('sha256')
+                  .update(Buffer.from(project.content, 'base64')).digest('hex');
+                const lines = Buffer.from(manifest.content, 'base64').toString('utf8').split('\n');
+                const matches = lines.map((line, index) =>
+                  /^[0-9a-f]{64}  pyproject\.toml\r?$/.test(line) ? index : -1
+                ).filter(index => index >= 0);
+                if (matches.length !== 1) {
+                  throw new Error(`PR #${pull_number}: expected one pyproject.toml manifest entry`);
+                }
+                const index = matches[0];
+                const updated = `${digest}  pyproject.toml${lines[index].endsWith('\r') ? '\r' : ''}`;
+                if (lines[index] !== updated) {
+                  lines[index] = updated;
+                  const parent = (await github.rest.git.getCommit({owner, repo, commit_sha: ref})).data;
+                  const tree = (await github.rest.git.createTree({
+                    owner, repo, base_tree: parent.tree.sha,
+                    tree: [{path: 'MANIFEST.sha256', mode: '100644', type: 'blob', content: lines.join('\n')}]
+                  })).data;
+                  const commit = (await github.rest.git.createCommit({
+                    owner, repo, tree: tree.sha, parents: [ref],
+                    message: 'chore: refresh dependency manifest\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+                  })).data;
+                  await github.rest.git.updateRef({
+                    owner, repo, ref: `heads/${pr.head.ref}`, sha: commit.sha, force: false
+                  });
+                  await github.rest.actions.createWorkflowDispatch({
+                    owner, repo, workflow_id: 'ci.yml', ref: pr.head.ref
+                  });
+                  core.info(`PR #${pull_number}: refreshed the manifest and dispatched CI`);
+                  continue;
+                }
+              }
+            }
             const checks = await github.paginate(github.rest.checks.listForRef,
               {owner, repo, ref, per_page: 100});
             const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef,
               {owner, repo, ref, per_page: 100});
             const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
-              {owner, repo, head_sha: ref, event: 'pull_request', per_page: 100});
+              {owner, repo, head_sha: ref, per_page: 100});
+            const validationRuns = runs.filter(run =>
+              ['pull_request', 'workflow_dispatch'].includes(run.event));
+            if (trustedDependencyBranch && validationRuns.length === 0) {
+              const parent = (await github.rest.git.getCommit({owner, repo, commit_sha: ref})).data;
+              if (parent.message.startsWith('chore: refresh dependency manifest\n\n')) {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner, repo, workflow_id: 'ci.yml', ref: pr.head.ref
+                });
+                core.info(`PR #${pull_number}: dispatched missing CI for the refreshed manifest`);
+                continue;
+              }
+            }
             const accepted = new Set(['success', 'neutral', 'skipped']);
             const latestStatus = new Map();
             // GitHub returns statuses newest first; older failures must not override a retry.
@@ -66,15 +137,15 @@ jobs:
               if (!latestStatus.has(status.context)) latestStatus.set(status.context, status);
             }
             const latestRun = new Map();
-            for (const run of runs) {
+            for (const run of validationRuns) {
               const key = `${run.workflow_id}:${run.event}`;
               if (!latestRun.has(key) || latestRun.get(key).id < run.id) latestRun.set(key, run);
             }
-            if (expectedPrWorkflows.some(path => !runs.some(r => r.path?.split('@')[0] === path))) {
+            if (expectedPrWorkflows.some(path => !validationRuns.some(r => r.path?.split('@')[0] === path))) {
               core.info(`PR #${pull_number}: waiting for configured PR workflows`);
               continue;
             }
-            if (hasPrValidation && checks.length === 0 && latestStatus.size === 0 && runs.length === 0) {
+            if (hasPrValidation && checks.length === 0 && latestStatus.size === 0 && validationRuns.length === 0) {
               core.info(`PR #${pull_number}: waiting for CI to register`);
               continue;
             }
